@@ -10,7 +10,8 @@ distance kernels over the rows. It keeps three promises:
 2. **One answer everywhere.** The kernels (`F32Row`, `I8Row`, `U8Row`) compute squared L2 and
    dot products, with early exits for pruned search. They use wasm SIMD where `simd128` is
    enabled and four scalar lanes elsewhere, summing in the same order, so a distance is bitwise
-   the same on every target.
+   the same on every target. `U4Row` codes a vector in four bits a component, an eighth of its
+   `f32`s, and estimates dot products to pick the candidates that the whole vectors then rank.
 3. **No panics.** Headers are validated on decode, ranges past a page's capacity are `None`, and
    a short row or query is scored over the shorter of the two.
 
