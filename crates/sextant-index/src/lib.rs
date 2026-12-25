@@ -9,7 +9,8 @@
 //!
 //! The kernels ([`F32Row`], [`I8Row`], [`U8Row`]) compute squared L2 and dot products, with early
 //! exits for pruned search, using wasm SIMD where it is enabled and giving bitwise the same
-//! results everywhere.
+//! results everywhere. A [`U4Row`] is four bits a component: a dot product with a [`U4Query`]
+//! estimates the vector's, to find the candidates that the whole vectors then rank.
 //!
 //! The crate knows storage facts only: strides and aux widths arrive as parameters, and
 //! partitions, centroids and search policy belong to the layer above. Library code never panics;
@@ -53,7 +54,8 @@
 extern crate alloc;
 
 // Layers, each using only those before it: `error`, then `run` and `header`, then `layout`, then
-// `payload`, `memory` and `slab`. `kernel` stands alone.
+// `payload`, `memory` and `slab`. `code` and `kernel` stand alone.
+mod code;
 mod error;
 mod header;
 mod kernel;
@@ -63,6 +65,7 @@ mod payload;
 mod run;
 mod slab;
 
+pub use code::{U4Query, U4Row};
 pub use error::{GrowFailed, HeaderError, PayloadError, SlabError};
 pub use header::{
     FORMAT_VERSION, MAGIC_PAGE, MAGIC_SLAB, MAX_RUNS, MetaStride, PAGE_HEADER_SIZE, PageHeader,
