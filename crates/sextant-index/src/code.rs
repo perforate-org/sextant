@@ -26,6 +26,14 @@ const FACTOR: usize = 4;
 /// The magnitude the outermost codes stand for, as shares of the vector's largest.
 const CLIPS: [f32; 7] = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
+/// The bytes of codes in a block, summed lane by lane.
+const LANES: usize = 32;
+
+/// How many blocks sum up in 16 bits: each adds at most 2 · 15 · 127 to a lane.
+const RUN: usize = 8;
+
+const _: () = assert!(RUN * 2 * 15 * 127 <= 0x7fff, "a lane holds a run");
+
 /// A row of four-bit codes, made by [`U4Row::encode`].
 #[derive(Clone, Copy, Debug)]
 pub struct U4Row<'a> {
@@ -70,18 +78,46 @@ impl<'a> U4Row<'a> {
 
     /// About the dot product of the vector the row stands for and the query's, which must have
     /// as many components.
+    #[inline]
     #[must_use]
     pub fn dot(self, query: &U4Query) -> f32 {
-        let both = self.codes.iter().zip(&query.low).zip(&query.high);
-        // One plain loop, which compilers turn into multiply-add lanes.
-        let sum = both.fold(0_i32, |sum, ((&codes, &low), &high)| {
-            sum.wrapping_add(i32::from(i16::from(codes & 15)).wrapping_mul(i32::from(low)))
-                .wrapping_add(i32::from(i16::from(codes >> 4)).wrapping_mul(i32::from(high)))
+        let runs = self.codes.chunks(RUN * LANES).zip(query.runs());
+        let sum = runs.fold(0_i32, |sum, (codes, (low, high))| {
+            sum.wrapping_add(run(codes, low, high))
         });
         // `u − 7.5` steps for each `u`, twice over to stay whole.
         let twice = sum.wrapping_mul(2).wrapping_sub(query.offset);
         self.factor * query.step * float(twice)
     }
+}
+
+/// The dot product of at most [`RUN`] blocks of codes with the query's components.
+///
+/// 16-bit lanes, plain loops over arrays: compilers turn them into the widest vectors a target
+/// has, twice as fast as widening every product to 32 bits.
+#[inline]
+fn run(codes: &[u8], low: &[i16], high: &[i16]) -> i32 {
+    let (blocks, rest) = codes.as_chunks::<LANES>();
+    let ((lows, low), (highs, high)) = (low.as_chunks::<LANES>(), high.as_chunks::<LANES>());
+    let mut lanes = [0_i16; LANES];
+    for ((codes, low), high) in blocks.iter().zip(lows).zip(highs) {
+        for (((lane, code), low), high) in lanes.iter_mut().zip(codes).zip(low).zip(high) {
+            *lane = lane.wrapping_add(products(*code, *low, *high));
+        }
+    }
+    let rest = rest.iter().zip(low).zip(high);
+    let rest = rest.map(|((&code, &low), &high)| products(code, low, high));
+    lanes
+        .into_iter()
+        .chain(rest)
+        .fold(0_i32, |sum, lane| sum.wrapping_add(i32::from(lane)))
+}
+
+/// What the two components of a byte of codes add to a dot product.
+#[inline]
+fn products(codes: u8, low: i16, high: i16) -> i16 {
+    let first = i16::from(codes & 15).wrapping_mul(low);
+    first.wrapping_add(i16::from(codes >> 4).wrapping_mul(high))
 }
 
 /// A query rounded to eight bits, for the dot products of [`U4Row`]s with it.
@@ -97,6 +133,12 @@ pub struct U4Query {
 }
 
 impl U4Query {
+    /// What each [`RUN`] of blocks of a row's codes is multiplied by.
+    fn runs(&self) -> impl Iterator<Item = (&[i16], &[i16])> {
+        let runs = |lanes| <[i16]>::chunks(lanes, RUN * LANES);
+        runs(&self.low).zip(runs(&self.high))
+    }
+
     /// The query `vector`.
     #[must_use]
     pub fn new(vector: &[f32]) -> Self {
