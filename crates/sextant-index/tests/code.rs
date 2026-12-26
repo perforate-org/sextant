@@ -77,12 +77,24 @@ fn nothing_to_score_scores_nothing() {
     assert!(zero == 0.0, "{zero}");
 }
 
+#[test]
+fn the_largest_products_all_count() {
+    for dims in [1_u16, 63, 64, 65, 511, 512, 513, 1100] {
+        for sign in [1.0, -1.0] {
+            let n = usize::from(dims);
+            let found = estimate(&vec![1.0; n], &vec![sign; n]);
+            let exact = sign * f32::from(dims);
+            assert!((found - exact).abs() < 1e-2, "{found}, not {exact}");
+        }
+    }
+}
+
 proptest! {
     /// The estimate errs by what rounding lost, which is far less than the
     /// product of the norms.
     #[test]
     fn an_estimate_is_close(
-        pairs in prop::collection::vec((-1.0f32..1.0, -1.0f32..1.0), 64..400),
+        pairs in prop::collection::vec((-1.0f32..1.0, -1.0f32..1.0), 64..1200),
     ) {
         let (row, query): (Vec<f32>, Vec<f32>) = pairs.into_iter().unzip();
         let norms = (dot(&row, &row) * dot(&query, &query)).sqrt();
