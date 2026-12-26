@@ -155,6 +155,7 @@ pub fn sextant_index::U4Query::new(&[f32]) -> Self
 pub struct sextant_index::U4Row<'a>
 impl<'a> sextant_index::U4Row<'a>
 pub fn sextant_index::U4Row<'a>::dot(self, &sextant_index::U4Query) -> f32
+pub fn sextant_index::U4Row<'a>::dot_avx2(self, &sextant_index::U4Query) -> f32
 pub fn sextant_index::U4Row<'a>::encode(&[f32]) -> alloc::vec::Vec<u8>
 pub fn sextant_index::U4Row<'a>::new(&'a [u8]) -> Self
 pub const fn sextant_index::U4Row<'a>::stride(usize) -> usize

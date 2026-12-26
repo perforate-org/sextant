@@ -20,6 +20,9 @@
 
 use alloc::vec::Vec;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// The bytes before a row's codes.
 const FACTOR: usize = 4;
 
@@ -35,6 +38,43 @@ const RUN: usize = 8;
 const _: () = assert!(RUN * 2 * 15 * 127 <= 0x7fff, "a lane holds a run");
 
 /// A row of four-bit codes, made by [`U4Row::encode`].
+///
+/// ```
+/// use sextant_index::{U4Query, U4Row};
+///
+/// fn dots(rows: &[Vec<u8>], query: &U4Query) -> Vec<f32> {
+///     #[cfg(target_arch = "x86_64")]
+///     if std::arch::is_x86_feature_detected!("avx2") {
+///         // SAFETY: the processor has AVX2.
+///         return unsafe { dots_avx2(rows, query) };
+///     }
+///     rows.iter().map(|row| U4Row::new(row).dot(query)).collect()
+/// }
+///
+/// #[cfg(target_arch = "x86_64")]
+/// #[target_feature(enable = "avx2")]
+/// fn dots_avx2(rows: &[Vec<u8>], query: &U4Query) -> Vec<f32> {
+///     let mut dots = Vec::new();
+///     for row in rows {
+///         dots.push(U4Row::new(row).dot_avx2(query));
+///     }
+///     dots
+/// }
+///
+/// let rows = [U4Row::encode(&[0.5, -0.5]), U4Row::encode(&[-0.5, -0.5])];
+/// assert_eq!(dots(&rows, &U4Query::new(&[1.0, 0.0])), [0.5, -0.5]);
+/// # // This is also the test of `dot_avx2`, as the crate's own tests forbid `unsafe`: every
+/// # // length up to several blocks and into a second run, at the largest products too.
+/// # for dims in (0..300_u16).chain(500..530) {
+/// #     let ramp: Vec<f32> = (0..dims).map(|at| f32::from(at * 37 % 101) - 50.0).collect();
+/// #     let vectors = [ramp, vec![1.0; dims.into()], vec![-1.0; dims.into()]];
+/// #     let rows = vectors.each_ref().map(|vector| U4Row::encode(vector));
+/// #     for query in vectors.each_ref().map(|vector| U4Query::new(vector)) {
+/// #         let expected = rows.each_ref().map(|row| U4Row::new(row).dot(&query));
+/// #         assert_eq!(dots(&rows, &query), expected);
+/// #     }
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct U4Row<'a> {
     factor: f32,
@@ -85,6 +125,26 @@ impl<'a> U4Row<'a> {
         let sum = runs.fold(0_i32, |sum, (codes, (low, high))| {
             sum.wrapping_add(run(codes, low, high))
         });
+        self.scaled(sum, query)
+    }
+
+    /// [`U4Row::dot`], bit for bit, two to three times as fast.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2. A function compiled for it calls this without `unsafe`, and
+    /// has it inlined, so put the loop over the rows in one, as in the example of [`U4Row`].
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[must_use]
+    #[target_feature(enable = "avx2")]
+    pub fn dot_avx2(self, query: &U4Query) -> f32 {
+        self.scaled(avx2::sum(self.codes, &query.low, &query.high), query)
+    }
+
+    /// The dot product of the vectors, from the `sum` of the products of codes and components.
+    #[inline]
+    fn scaled(self, sum: i32, query: &U4Query) -> f32 {
         // `u − 7.5` steps for each `u`, twice over to stay whole.
         let twice = sum.wrapping_mul(2).wrapping_sub(query.offset);
         self.factor * query.step * float(twice)
@@ -96,7 +156,7 @@ impl<'a> U4Row<'a> {
 /// 16-bit lanes, plain loops over arrays: compilers turn them into the widest vectors a target
 /// has, twice as fast as widening every product to 32 bits.
 #[inline]
-fn run(codes: &[u8], low: &[i16], high: &[i16]) -> i32 {
+fn run(codes: &[u8], low: &[i8], high: &[i8]) -> i32 {
     let (blocks, rest) = codes.as_chunks::<LANES>();
     let ((lows, low), (highs, high)) = (low.as_chunks::<LANES>(), high.as_chunks::<LANES>());
     let mut lanes = [0_i16; LANES];
@@ -105,27 +165,33 @@ fn run(codes: &[u8], low: &[i16], high: &[i16]) -> i32 {
             *lane = lane.wrapping_add(products(*code, *low, *high));
         }
     }
-    let rest = rest.iter().zip(low).zip(high);
-    let rest = rest.map(|((&code, &low), &high)| products(code, low, high));
-    lanes
-        .into_iter()
-        .chain(rest)
-        .fold(0_i32, |sum, lane| sum.wrapping_add(i32::from(lane)))
+    lanes.into_iter().fold(tail(rest, low, high), |sum, lane| {
+        sum.wrapping_add(i32::from(lane))
+    })
+}
+
+/// The dot product of the codes after the last whole block.
+#[inline]
+fn tail(codes: &[u8], low: &[i8], high: &[i8]) -> i32 {
+    let bytes = codes.iter().zip(low).zip(high);
+    bytes.fold(0_i32, |sum, ((&codes, &low), &high)| {
+        sum.wrapping_add(i32::from(products(codes, low, high)))
+    })
 }
 
 /// What the two components of a byte of codes add to a dot product.
 #[inline]
-fn products(codes: u8, low: i16, high: i16) -> i16 {
-    let first = i16::from(codes & 15).wrapping_mul(low);
-    first.wrapping_add(i16::from(codes >> 4).wrapping_mul(high))
+fn products(codes: u8, low: i8, high: i8) -> i16 {
+    let first = i16::from(codes & 15).wrapping_mul(i16::from(low));
+    first.wrapping_add(i16::from(codes >> 4).wrapping_mul(i16::from(high)))
 }
 
 /// A query rounded to eight bits, for the dot products of [`U4Row`]s with it.
 #[derive(Clone, Debug)]
 pub struct U4Query {
     /// The components the low nibbles stand for: the first, the third and so on.
-    low: Vec<i16>,
-    high: Vec<i16>,
+    low: Vec<i8>,
+    high: Vec<i8>,
     /// 15 times the sum of all of them.
     offset: i32,
     /// Half of what one of their units stands for.
@@ -134,8 +200,8 @@ pub struct U4Query {
 
 impl U4Query {
     /// What each [`RUN`] of blocks of a row's codes is multiplied by.
-    fn runs(&self) -> impl Iterator<Item = (&[i16], &[i16])> {
-        let runs = |lanes| <[i16]>::chunks(lanes, RUN * LANES);
+    fn runs(&self) -> impl Iterator<Item = (&[i8], &[i8])> {
+        let runs = |lanes| <[i8]>::chunks(lanes, RUN * LANES);
         runs(&self.low).zip(runs(&self.high))
     }
 
@@ -212,10 +278,13 @@ fn code(v: f32, step: f32) -> u8 {
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
     reason = "clamped to 1..=255 first, where truncating rounds down"
 )]
-fn rounded(v: f32, step: f32) -> i16 {
-    ((v / step + 128.5).clamp(1.0, 255.0) as i16).wrapping_sub(128)
+fn rounded(v: f32, step: f32) -> i8 {
+    ((v / step + 128.5).clamp(1.0, 255.0) as u8)
+        .wrapping_sub(128)
+        .cast_signed()
 }
 
 #[expect(
